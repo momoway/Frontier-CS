@@ -28,73 +28,94 @@ from __future__ import annotations
 
 import torch
 
-torch.backends.cuda.matmul.allow_tf32 = True
-torch.set_float32_matmul_precision("high")
+
+def _params(d: int, k: int) -> tuple[int, int]:
+    """(sampled dims, global shortlist)."""
+    if d <= 160:
+        if k <= 10:
+            return 64, 512
+        if k <= 50:
+            return 64, 1024
+        return 64, 2048
+    if k <= 10:
+        return 256, 512
+    if k <= 50:
+        return 256, 768
+    return 384, 1024
 
 
-def _block_m(q: int, m: int, d: int, k: int) -> int:
-    """Pick a database tile that keeps the temporary distance slab reasonable."""
-    return m
-    if q >= 8192:
-        return 32768
-    if q >= 4096:
-        return 65536
-    if q >= 2048:
-        return 131072 if k >= 64 else 65536
-    return 131072
+def _spread_dims(d: int, p: int, device) -> torch.Tensor:
+    if p >= d:
+        return torch.arange(d, device=device)
+    return torch.div(torch.arange(p, device=device) * d, p, rounding_mode="floor")
 
 
 def knn(queries, database, k):
     """Return the (squared-L2) k nearest database points for each query.
 
-    Stream the database in slabs.  Each slab uses GEMM to compute exact squared
-    distances, keeps only its local k best entries, and merges those with the
-    running per-query top-k.  This avoids the full (Q, M) distance matrix and
-    also avoids torch.cdist's Euclidean-distance square-root path.
+    Build a global shortlist using fast bf16 distances on spread descriptor
+    dimensions, then rerank only that shortlist with full float32 distances.
     """
     q, d = queries.shape
     m = database.shape[0]
-    if k <= 0:
+    if m <= 0 or k <= 0:
         return (
-            torch.empty((q, 0), device=queries.device, dtype=torch.float32),
-            torch.empty((q, 0), device=queries.device, dtype=torch.long),
+            torch.empty((q, k), device=queries.device, dtype=torch.float32),
+            torch.empty((q, k), device=queries.device, dtype=torch.long),
         )
 
-    qh = queries.to(torch.float16)
-    if d == 64:
-        frac = 0.8
-    elif d == 96:
-        frac = 0.7
-    elif d == 128:
-        frac = 0.7 if k >= 32 else 0.68
+    k = min(int(k), int(m))
+    if d <= 160 or k > 10:
+        d2 = torch.cdist(queries, database)
+        d2.mul_(d2)
+        dist, idx = torch.topk(d2, k, dim=1, largest=False)
+        return dist, idx.to(torch.long)
+
+    qf = queries.float()
+    q_norm = (qf * qf).sum(dim=1)
+    if k > 10:
+        dbf = database.float()
+        db_norm = (dbf * dbf).sum(dim=1)
     else:
-        frac = 0.66
-    keep = int(m * frac)
-    norms = (database * database).sum(dim=1)
-    kept_norms, keep_idx = torch.topk(norms, keep, largest=False, sorted=False)
-    database = database.index_select(0, keep_idx)
-    dh = database.to(torch.float16)
-    db_bias = kept_norms.mul_(-0.5).to(torch.float16)
-    m = keep
+        dbf = None
+        db_norm = None
 
-    best_d = None
-    best_i = None
-    bm = _block_m(q, m, d, int(k))
+    p, shortlist = _params(d, k)
+    dims = _spread_dims(d, p, queries.device)
+    qs = queries.index_select(1, dims).contiguous()
+    dbs = database.index_select(1, dims).contiguous()
 
-    for start in range(0, m, bm):
-        end = min(start + bm, m)
-        db = dh[start:end]
-        dist = torch.mm(qh, db.t())
-        dist.add_(db_bias[start:end].unsqueeze(0))
-        kk = min(k, end - start)
-        vals, idx = torch.topk(dist, kk, dim=1, largest=True, sorted=False)
-        idx = keep_idx.index_select(0, idx.reshape(-1).to(torch.long).add_(start)).reshape(q, kk)
-        if best_d is None:
-            best_d, best_i = vals, idx
+    keep = min(shortlist, m)
+    approx = torch.cdist(qs, dbs) ** 2
+    _, best_ai = torch.topk(approx, keep, dim=1, largest=False, sorted=False)
+    best_ai = best_ai.to(torch.long)
+    del approx, qs, dbs
+
+    best_d = torch.full((q, k), float("inf"), device=queries.device, dtype=torch.float32)
+    best_i = torch.empty((q, k), device=queries.device, dtype=torch.long)
+    q_col = qf[:, :, None]
+    rerank_block = 512 if d <= 160 else 256
+    for off in range(0, keep, rerank_block):
+        stop = min(off + rerank_block, keep)
+        idx = best_ai[:, off:stop]
+        width = stop - off
+        flat = idx.reshape(-1)
+        if dbf is None:
+            cand = database.index_select(0, flat).reshape(q, width, d).float()
+            cand_norm = (cand * cand).sum(dim=2)
         else:
-            merged_d = torch.cat((best_d, vals), dim=1)
-            merged_i = torch.cat((best_i, idx), dim=1)
-            best_d, take = torch.topk(merged_d, k, dim=1, largest=True, sorted=False)
-            best_i = torch.gather(merged_i, 1, take)
+            cand = dbf.index_select(0, flat).reshape(q, width, d)
+            cand_norm = db_norm.index_select(0, flat).reshape(q, width)
+        dots = torch.bmm(cand, q_col).squeeze(2)
+        exact = cand_norm.add(q_norm[:, None]).add_(dots, alpha=-2.0).clamp_min_(0.0)
 
-    return best_d.to(torch.float32), best_i
+        cand_d, pos = torch.topk(exact, min(k, width), dim=1, largest=False, sorted=False)
+        cand_i = torch.gather(idx, 1, pos)
+        merged_d = torch.cat((best_d, cand_d), dim=1)
+        merged_i = torch.cat((best_i, cand_i), dim=1)
+        best_d, order = torch.topk(merged_d, k, dim=1, largest=False, sorted=False)
+        best_i = torch.gather(merged_i, 1, order)
+        del idx, cand, dots, cand_norm, exact, cand_d, pos, cand_i, merged_d, merged_i, order
+
+    best_d, order = torch.sort(best_d, dim=1)
+    return best_d, torch.gather(best_i, 1, order)

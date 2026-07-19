@@ -1,0 +1,4 @@
+source_run=ivfconfirm-20260718-214923
+rep=2  score=98.4
+recovery=scored-exact (sha256 byte-match)
+files=['search.py', 'triton_search.py']

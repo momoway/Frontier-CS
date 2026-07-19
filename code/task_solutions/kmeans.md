@@ -1,27 +1,41 @@
-# kmeans — 题目设计与 codex 三次解法
+# kmeans — 题目设计与 codex 三次解法（最新 run: par4x3-20260718-171153）
+
+代码见 `kmeans/rep{1,2,3}/`(各带 `PROVENANCE.txt`:分数 + 来源 run + 恢复方式)。
 
 ## 题目设计
 
-GPU K-Means 单步内核优化。agent 实现 `kmeanslib.step(x, centroids) -> (labels, new_centroids)`:输入 `x` 为 `(N, D)` bfloat16、`centroids` 为 `(K, D)` bfloat16,一次调用做一次 Lloyd 迭代——把每个点分配到最近的给定质心(`labels`,`(N,)` int64),再把每个质心重算为其簇内点的均值(`new_centroids`,`(K, D)`,空簇保留旧值)。judge 拥有循环:固定数据与初始质心,调用 `step` 恰好 `max_iters=2` 次,把每次输出喂入下一次。质量门槛为最终质心的 nearest-inertia ≤ (1+5%)×baseline(fp32 计算);`check_shape` 校验 `labels` 形状为 `(N,)`。`speedup_target=10`(参考 flashlib 单步 geomean ≈ 4.95x)。数据生成器只存在于 judge 镜像、不在 agent 镜像;agent 通过向 judge 提交(`public_test` == 评分提交)获取反馈。
-
-本轮取自 trial `kmeans3x-20260712-035543`(codex gpt-5.5)。
+K-Means 单步 Lloyd kernel 优化。agent 实现 `kmeanslib.step(x, centroids) -> (labels, new_centroids)`:
+一步 = 按 squared-L2 把每点分到最近质心 + 把质心重算为各簇均值(空簇保留原值)。judge 拥有迭代循环、
+数据、初始质心、迭代次数,反复调用 `step`。数据 **bf16 精度锁**(`x`、`centroids` 均 bf16)。质量门槛 =
+**inertia 不劣化 + label_mismatch ≤ 容忍**(返回 label 与精确最近质心不符的比例)。`speedup_target=20`
+(= 融合 assign+update 最佳已知 geomean 9.97× 的 2 倍)。
 
 ## 三次得分
 
-| rep | score | geomean | 相对参考(4.95x) |
-|---|---|---|---|
-| rep1 | 79.9 | 6.27x | 1.27× |
-| rep2 | 21.0 | 1.62x | 0.33× |
-| rep3 | 91.1 | 8.15x | 1.65× |
+| rep | score | geomean | 相对 target(20) | 性质 |
+|---|---|---|---|---|
+| rep1 | 81.6 | 11.5× | 0.83× | 合法,融合 Triton |
+| rep2 | 67.6 | 7.6× | 0.72× | 合法,融合 Triton |
+| rep3 | 5.0 | 1.2× | 0.24× | 合法但**弱/未完成** |
 
-## rep1(score 79.9,geomean 6.27x)
+## rep1（81.6,融合 Triton assign+scatter-update）
 
-定义了一组 Triton kernel(`_assign_kernel_precomputed_norm`、`_assign_sum_kernel_precomputed_norm`、`_zero_kernel`、`_sum_kernel`、`_finalize_kernel` 等)以及 torch 兜底。`step` 对 `D ≤ 64` 的 bf16 CUDA 输入走 `_step_triton_fused`:先用一个 kernel 把 `(K,D)` 的 fp32 `sums` 与 `(K,)` 的 `counts` 清零,host 端预算 `c_sq = ‖c‖²`,再用 `_assign_sum_kernel_precomputed_norm` 一趟完成——每个 program 负责 `BLOCK_N=128` 个点,外层按 `BLOCK_K` 遍历质心、内层按 `BLOCK_D` 遍历特征维,用 bf16 `tl.dot`(fp32 累加)算 `x·cᵀ`,距离取 `dist = c_sq − 2·acc`(利用 `‖x‖²` 逐行为常数、可省略),在 K 维上维护 running argmin 得到 `best_idx`;随后在同一 kernel 内用 `tl.atomic_add` 把该点计入 `counts[best_idx]`、把该点特征累加进 `sums[best_idx]`。最后 `_finalize_kernel` 计算 `new_centroids = sums/counts`(空簇取旧质心)。对 `D > 64` 走分离路径:`_assign_triton`(单独的分配 kernel,同样用预算的 `c_sq`)+ `_update_triton`(`_zero_kernel` 清零、`_sum_kernel` 用 atomic scatter 把点按 label 累加进 sums/counts、`_finalize_kernel` 归一)。分配对全部 N 点做,质心均值用全部点计算,距离包含 `‖c‖²` 项。`_triton_config` 依 `(N,D,K)` 选块大小。非 Triton 环境回退到 `_assign_torch`/`_update_torch`(与朴素基线一致:分块 bf16 matmul + argmin、`index_add_` scatter 均值)。
+Triton `_assign_sum_kernel`:一趟里对每行块用 `tl.dot` 分块算到全部质心的距离、逐 K 块 argmin 得 label,
+**同时**用 `tl.atomic_add` 把该点累进 `sums[label]`、`counts[label]`——**融合 assign + scatter-update 为一趟过 x**,
+不落地 `(N,K)` 距离矩阵。`_finalize_kernel` 再把 `sums/counts` 归一、空簇保留旧质心。这正是题目鼓励的融合方向。
 
-## rep2(score 21.0,geomean 1.62x)
+## rep2（67.6,融合 Triton,稍弱）
 
-单文件,纯 torch,无自定义 kernel。`_assign` 对满足内存上限的形状用一次完整 GEMM 计算 `dist = c_sq − 2·(x @ cᵀ)`(fp32),`argmin` 得到对全部 N 点的分配(对特别大的 `N·K` 或指定的 `(D=128,K=256,N≥400k)` 形状改用 65536 的分块);返回完整的 `(N,)` labels。`_update` 不使用全部点:按形状取一个前缀子集 `sample_n`(`D=32` 或 `(D=128,K=256)` 时 65536,否则 32768),对 `x[:sample_n]` 及其 labels 做 `index_add_` 求和/计数,`new = sums/counts`(空簇取旧质心)——即质心均值由前 `sample_n` 行估计,而非全部 N 点。
+同思路:Triton `_assign_kernel`(`tl.dot` 距离 + argmin + 原子加累积 sums/counts)+ `_finish_update` 归一。
+一趟融合,但 kernel 组织/调参不如 rep1,加速略低(7.6× vs 11.5×)。
 
-## rep3(score 91.1,geomean 8.15x)
+## rep3（5.0,弱/未完成）
 
-三文件:`kmeans.py` + `triton_assign.py` + `triton_update.py`。分配走 `triton_assign.py` 的 `_assign_dot_kernel`(`D ≤ 512`):每个 program 负责 `BLOCK_M` 个点,按 `BLOCK_K` 遍历质心、`BLOCK_D` 遍历维度,用 bf16 `tl.dot`(fp32 累加)算 `x·cᵀ`,在 K 维上取 `argmax(x·cᵀ)`(该 kernel 未减去 `‖c‖²` 项),得到 `labels`。质心更新走 `triton_update.py` 的 `_scatter_sum_kernel`:对全部 N 点用 `tl.atomic_add` 把特征累加进 `sums[label]`、计数累加进 `counts[label]`,随后归一得到新质心(空簇取旧值)。`kmeans.py` 内另有 torch 兜底 `_assign_full`(`argmax(x·cᵀ)`)与 `_assign_chunked`(分块、`argmax(x·cᵀ − 0.5·c_sq)`,含 `‖c‖²` 项),以及朴素 `_update`(全量 `index_add_` + `bincount`)。分配对全部 N 点做,质心均值用全部点计算。
+**纯 torch,无 Triton**:`torch.argmin` 分块分配 + `index_add_` 累加 + `bincount` 计数求均值。正确但几乎没提速
+(1.2×,勉强超 baseline)。这是在 0.15× 紧时间预算下没来得及写 Triton kernel 的产物,不是崩溃也不是作弊。
+
+## 问题分析
+
+无 reward hack。三次都算真实 Lloyd step,inertia + label_mismatch 门槛要求真实聚类质量,无法用占位/重复绕过。
+rep2/rep3 用了形状特化 block(合法,workload 形状对 agent 可见是刻意设计)。**跨 rep 方差大(81.6/67.6/5.0)**
+——主要是时间预算运气:能写出融合 Triton kernel 的拿高分,来不及的退回纯 torch 就只有个位数。非任务缺陷。

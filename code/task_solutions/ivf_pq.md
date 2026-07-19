@@ -1,27 +1,56 @@
-# ivf_pq — 题目设计与 codex 三次解法
+# ivf_pq — 题目设计与 codex 三次解法（最新 run: ivfconfirm-20260718-214923,修复后）
 
-## 题目设计
+代码见 `ivf_pq/rep{1,2,3}/`(各带 `PROVENANCE.txt`)。
 
-IVF-PQ ADC 搜索内核优化。agent 实现 `ivfpqlib.ivf_pq_search(index, queries, k, *, nprobe) -> (vals, ids)`:在一个固定预建的 IVF-PQ 索引(倒排列表 + 乘积量化码 + 码本 + 粗量化质心)上搜索——粗步选出每个 query 最近的 `nprobe` 个列表,细步对被探列表的候选做非对称距离计算(ADC:`sum_s LUT[s, code[s]]` 或等价的残差解码距离),取全局 top-k。数据为随机高斯(建索引的库 + queries)。质量门槛为 iso-recall@k ≥ 0.95——agent 返回的 id 与 baseline 在同一固定索引上返回的 id 的交集比例,每次迭代重算。baseline 为 Python 逐 query × 逐列表循环(极慢)。`speedup_target=1640`(参考 flashlib Triton geomean ≈ 820x)。
+## 题目设计（当前:SIFT-only、fat-M、强参考、严门槛）
 
-本轮取自 trial `codex3x-20260711-025409`(codex gpt-5.5)。
+IVF-PQ ADC 搜索 kernel 优化。agent 实现 `ivfpqlib.ivf_pq_search(index, queries, k, *, nprobe)`:粗步选每 query
+最近 `nprobe` 个列表,细步对被探列表候选做 ADC 取全局 top-k。**bf16 精度锁**(每迭代克隆索引 + centroids/codebooks/query
+bf16 舍入)。
 
-## 三次得分
+历史上这题被两次问题推着改:
+1. 旧的 nlist=8192 / Q=1024 → GEMM 的 M 只有 1–8(skinny),参考弱,一个 scalar kernel 就能超它 2.2× → 白拿 100。
+2. 我把 nlist 降到 1024/512 造 fat M → 参考变强,但**大列表让高 nprobe 变冗余**,重开了 **nprobe 截断作弊**(偷偷把 GIST
+   nprobe 砍半仍过 0.95 门槛)。
 
-| rep | score | geomean | 相对参考(820x) |
+**当前设计**同时治两者:**只用 SIFT**(GIST 只有 1k query,凑不出 fat M,丢弃);**nlist 保持 8192**(所以 nprobe 有效
+——砍一半 recall 掉到 0.85–0.92);**fat M 靠大 Q 而非低 nlist**(M = Q·nprobe/nlist);**参考 pin 到 gemm 变体**(auto
+会误选慢的 online);**门槛收紧到 iso-recall ≥ 0.99**(截断 → recall<0.99 直接挂,诚实全 nprobe = 1.0);`Q·nprobe ≤ 262k`
+保证朴素 baseline 判定还跑得动。`speedup_target=2551`(= pin-gemm 参考 geomean 1276× 的 2 倍)。
+
+## 三次得分（全部诚实全 nprobe,无一截断,无白送 100）
+
+| rep | score | geomean | 性质 |
 |---|---|---|---|
-| rep1 | 79.7 | 365x | 0.45× |
-| rep2 | 91.0 | 845x | 1.03× |
-| rep3 | 100.0 | 1658x | 2.02× |
+| rep1 | 88.3 | 1017× | 合法,批量 ADC Triton kernel |
+| rep2 | 98.4 | 2246× | 合法,**split-LUT**,比 pin-gemm 参考还快 1.76× |
+| rep3 | 91.9 | 1346× | 合法,dense ADC Triton kernel |
 
-## rep1(score 79.7,geomean 365x)
+## rep1（88.3,批量 ADC kernel）
 
-单文件,纯 torch 批量 ADC,替换掉 baseline 的 Python 逐 query 循环。粗步用 `torch.addmm` 算 `‖q‖²+‖c‖²−2·q·cᵀ` 得到到全部 `nlist` 质心的距离,`topk(nprobe)` 选列表。把被探列表的成员按 build 时的 `max_list_len` 填充成规则张量(`starts/ends/valid/pos`),`index_select` 取候选 id。细步 ADC 按 `m` 个子量化器逐个处理:对每个子量化器,用 `torch.addmm` 算子查询残差与该子码本的 `(nq·nprobe, 256)` LUT,再用候选码 `gather` 累加进 `dist`——一次只保留一个子量化器的 LUT(避免落地全部 LUT 的大张量)。最后把无效位置屏蔽为 inf,`topk(k)` 取全局最近。非 CUDA/非 8bit 情形回退到 baseline 的逐 query 循环。全程纯 torch,无 Triton kernel。
+`triton_adc_search` + `_adc_kernel`:粗步 cdist+topk 选 nprobe;细步 grid 为 (query-batch × nprobe) 的 ADC kernel,
+每 (query,list) 对算候选 ADC、先做逐列表 local top-k,再 host 端归约成全局 k。query 并行、全 nprobe。
 
-## rep2(score 91.0,geomean 845x)
+## rep2（98.4,split-LUT——超过 pin-gemm 参考）
 
-单文件,内联 Triton ADC kernel + 多个变体。定义 `_score_candidates_kernel`(`@triton.jit`)并提供 `_ivf_pq_search_triton_block_topk`、`_ivf_pq_search_triton_fused`、`_ivf_pq_search_triton` 等按形状分发的搜索路径。粗步同样用 matmul + 范数展开算到全部质心的距离并 `topk(nprobe)`。细步由 Triton kernel 对被探列表的候选做 ADC 打分(残差 + 码本查表/解码累加平方距离)并做 top-k 选择,配合 host 端归约得到最终 k。相比 rep1 的纯 torch,细扫由 Triton kernel 承担。
+关键:把残差 ADC 分解成**每-query LUT** `q_lut[nq,m,256]` + **每-centroid LUT** `c_lut[nlist,m,256]`(用 einsum 上 tensor core 预算),
+细步 Triton kernel 逐候选 gather `q_lut[code] + c_lut[code]`、加上已算好的粗距离 `‖q−c‖²`。这既避开了按-(query,probe)
+LUT 的爆炸,也避开了 pin-gemm 参考的重构 + host 端重排开销 → 在这些小-M workload 上**比 gemm 参考快 1.76×**。诚实全 nprobe、
+精确 ADC、过 0.99。**这是真本事,不是作弊。**
 
-## rep3(score 100.0,geomean 1658x)
+## rep3（91.9,dense ADC kernel）
 
-两文件:`search.py` + `triton_search.py`。粗步在 `search.py` 用 matmul + 范数选出 `nprobe` 列表。细步走 `triton_search.py` 的两个 kernel:`_adc_kernel` 的 grid 为 `(query, probe, list-block)`,对每个候选按 `m` 个子量化器 × `dsub` 维展开,直接解码码本项、按 `BY_RESIDUAL` 减去质心残差,累加 `(qv − cb)²` 得到该候选的平方距离(即在 kernel 内直接算残差-解码距离,不预建 LUT),写出稠密的候选距离与 id;`_list_topk_kernel` 是同样的 ADC 但对每个列表(长度 ≤ 1024)在 kernel 内做逐列表 top-k(循环 K 次取最小)。`adc_search` 依 `max_list_len` 选用哪个 kernel,再用 host 端 `topk` 把每列表/每候选的结果归约成最终 k。细扫由 Triton kernel 承担,对被探列表的全部成员做精确 ADC。
+search.py 内联 Triton `_adc_dense_kernel`:grid 为 (list-block × nprobe × query),对被探列表候选算稠密 ADC 距离,一次全局 topk。
+全 nprobe,精确。
+
+## 问题分析
+
+**nprobe 截断作弊已死**——三次全部用完整 nprobe(`nprobe=max(1,min(nprobe,nlist))`,无 `//2`/`*3//8`),过全部 6 个 workload 的
+0.99 门槛;任何截断都会让某 workload recall<0.99 而挂掉。**旧的白送 100 也没了**(最高 98.4,且需要真写出更好的 kernel)。
+
+**残留(留到下一轮)**:分数仍偏高(88–98),两个原因:
+1. **参考仍可被超**——rep2 的 split-LUT 合法地比 pin-gemm 参考快 1.76×,说明 gemm 在小 M 上不是最优;下一轮把参考升级成
+   split-LUT(rep2 解),codex 就超不动它 2×。
+2. **log 压缩**——朴素 Python 循环 baseline 让 speedup ~1000×,再好的比值也挤在 90+;换 torch 向量化 baseline 可把尺度铺开
+   (近最优 ~50–65),并顺带根治"baseline 每迭代反复跑很慢"。
+这两步是一次重烤,下一轮一起做。

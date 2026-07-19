@@ -1,0 +1,4 @@
+source_run=ivfconfirm-20260718-214923
+rep=1  score=88.3
+recovery=replay reconstruction (approach-faithful)
+files=['search.py', 'triton_search.py']

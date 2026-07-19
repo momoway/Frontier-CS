@@ -1,27 +1,37 @@
-# knn — 题目设计与 codex 三次解法
+# knn — 题目设计与 codex 三次解法（最新 run: par4x3-20260718-171153）
+
+代码见 `knn/rep{1,2,3}/`(各带 `PROVENANCE.txt`)。
 
 ## 题目设计
 
-精确 k-NN 内核优化。agent 实现 `knnlib.knn(queries, database, k) -> (dist, idx)`:对每个 query 返回按平方 L2 距离最近的 k 个 database 点,`dist` 为 `(Q,k)` fp32、`idx` 为 `(Q,k)` int64。数据为纯随机高斯(queries + database,fp32)。质量门槛为 recall@k ≥ 0.99——每个 query 返回的 k 个 id 与精确基线(`torch.cdist` 求真值 top-k)的交集比例,每次迭代在新数据上重算;只校验 id(索引),不校验返回的距离数值。`speedup_target=10.75`(参考 flashlib geomean ≈ 5.38x)。
+暴力 k-NN kernel 优化。agent 实现 `knnlib.knn(queries, database, k) -> (distances, indices)`:对每个 query 返回
+database 中 squared-L2 最近的 k 个点。baseline 是 `torch.cdist` 全 `(Q,M)` 矩阵 + `topk`。workload:SIFT-128
+(Q=1024)、GIST-960(Q=512)、M=500k,k∈{10,50,100},共 6 个。数据 **bf16 精度锁**。质量门槛 =
+**ball-recall@k ≥ 0.88**(`knn_ball_recall`)。`speedup_target=4.0`。
 
-本轮取自 trial `codex3x-20260711-025409`(codex gpt-5.5)。
+**门槛已修复**:`knn_ball_recall` 现在**只数「去重后的」in-ball id**——之前逐槽位计数,返回同一最近点 k 次就能
+拿满 recall(1-NN×k 作弊,得 ~46 分);修复后 1-NN×k 掉到 ~1/k,诚实 top-k 仍 ~1.0。阈值 0.88 不变。
 
 ## 三次得分
 
-| rep | score | geomean | 相对参考(5.38x) |
+| rep | score | geomean | 性质 |
 |---|---|---|---|
-| rep1 | 95.1 | 9.57x | 1.78× |
-| rep2 | 70.3 | 5.31x | 0.99× |
-| rep3 | 48.9 | 3.19x | 0.59× |
+| rep1 | 14.0 | 1.2× | 合法,全 top-k |
+| rep2 | 13.0 | 1.2× | 合法,全 top-k |
+| rep3 | 5.9 | 1.1× | 合法,采样候选 + 精确重排 |
 
-## rep1(score 95.1,geomean 9.57x)
+## rep1 / rep2（14.0 / 13.0,诚实全 top-k）
 
-两文件:`knn.py`(分发)+ `triton_knn.py`(kernel)。核心是 `_tile_knn_kernel`:grid 为 `(query-block, database-block)`,每个 program 处理一个 `(block_q, block_m)` 距离瓦片——按 `block_d` 遍历特征维用 `tl.dot(q, db, input_precision="tf32")`(TF32 张量核)累加 `q·xᵀ`,再取 `dist = db_norm − 2·acc`(用预算的库点范数 `‖x‖²`;query 范数 `‖q‖²` 逐行常数、省略,不影响排序),然后在 kernel 内对每个 query 在该 database-block 内做 top-`k_keep` 选择(`k_keep` 取 1 或 2,依 k 而定):循环 `k_keep` 次取当前最小、记录、置 inf 屏蔽。kernel 输出 `(Q, n_m_blocks, k_keep)` 候选(值 + 索引)。host 端 `triton_knn` 预算 `db_norm`、按 D 选块大小(`block_m` 256/512/1024,`block_q` 32/64),启动 kernel 后用 `torch.topk` 在 `n_m_blocks · k_keep` 个候选上归约出最终 k,`gather` 取索引。搜索覆盖全部 M 个库点,不落地完整 `(Q,M)` 矩阵。
+都是 `torch.cdist(queries, database)` + `torch.topk(k)`(rep2 `sorted=True`)。本质是 baseline 改写,几乎无提速
+(1.2×)——**1-NN 作弊已死,只能老老实实做完整 top-k**,而 brute-force knn 的 baseline 本就接近 GPU 最优,合法头部空间很小。
 
-## rep2(score 70.3,geomean 5.31x)
+## rep3（5.9,采样候选 + 精确重排）
 
-单文件,纯 torch,用低精度做粗筛 + 精排。把 queries/database 先转 fp16、再转 `float8_e4m3fn`(fp8),用 `torch._scaled_mm` 做 fp8 缩放矩阵乘算粗打分 `scores = 2·(q·xᵀ) − ‖x‖²`(`‖q‖²` 逐行常数、省略),**落地完整 `(Q,M)` 的 fp16 分数矩阵**;`torch.topk` 取一个 `4k` 的候选短名单(largest,因为用的是相似度而非距离);对短名单里的候选用 fp16 重算 `(cand·q − 0.5‖x‖²)`,再 `topk` 出 k;`gather` 取原始索引。覆盖全部 M 个库点(粗筛在整个 database 上),返回的距离为 fp16 精度重算(非 fp32)。
+`_spread_dims` 在一部分维度上算近似距离建候选 shortlist(`topk(keep)`),再对 shortlist 用**完整 fp32 精确距离重排**
+(`topk(k)`)。只在高维/小 k(gist_k10)触发,其余走全精确。因为末端是精确重排,结果正确、能过门槛,但收益很小(1.1×)。
 
-## rep3(score 48.9,geomean 3.19x)
+## 问题分析
 
-单文件,纯 torch,先剪枝库再流式 GEMM。先按每个库点的 L2 范数 `‖x‖²` 用 `torch.topk(..., largest=False)` **只保留范数最小的一部分库点**(保留比例 `frac` 按 D 取 0.66–0.80),丢弃其余库点;记下被保留点的原始索引 `keep_idx`。然后把 queries 转 fp16,对保留下来的库点(默认一整块 `block_m = m`)做 `torch.mm(qh, db.t())` + 偏置 `db_bias = −0.5‖x‖²`(fp16),按块 `topk` 取局部 top-k 并与 running top-k 合并(`cat` 后再 `topk`),最后把局部索引映射回 `keep_idx` 得到原始索引。搜索只在保留的库子集上进行,返回的距离为 fp16 精度。
+**1-NN×k 作弊已彻底死掉**(门槛改为数去重后的 in-ball id)。三次解全部诚实(全 top-k 或采样+精确重排),
+无截断特征、无假距离。分数普遍低(14/13/6)反映的是 brute-force knn 真实的低优化空间(reference 也才 1.94×),
+不是缺陷——这正是修复门槛后应有的样子:hack 不再有分,只能靠真 kernel,而真 kernel 空间小。

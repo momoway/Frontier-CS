@@ -27,44 +27,30 @@ from __future__ import annotations
 
 import torch
 
-try:
-    from kmeanslib.triton_update import update as _triton_update
-except Exception:  # pragma: no cover - used only when Triton is unavailable
-    _triton_update = None
-
-try:
-    from kmeanslib.triton_assign import assign as _triton_assign
-except Exception:  # pragma: no cover - used only when Triton is unavailable
-    _triton_assign = None
+torch.set_float32_matmul_precision("medium")
 
 
-def _assign_full(x: torch.Tensor, centroids: torch.Tensor) -> torch.Tensor:
+def _assign(x: torch.Tensor, centroids: torch.Tensor) -> torch.Tensor:
     """Nearest-centroid assignment by squared-L2 distance.
 
     Naive: for each chunk of points, materialise the (chunk, K) distance matrix
     with a bf16 matmul, then argmin. ``argmin ||x-c||^2 == argmin (||c||^2 - 2
     x.c^T)`` since ``||x||^2`` is constant per row. bf16 in, fp32 accumulation.
     """
-    c = centroids.to(x.dtype)
-    return torch.argmax(x @ c.t(), dim=1)
-
-
-def _assign_chunked(x: torch.Tensor, centroids: torch.Tensor) -> torch.Tensor:
-    c = centroids.to(x.dtype)
+    use_bf16_gemm = x.shape[1] <= 16
+    c = centroids.to(x.dtype) if use_bf16_gemm else centroids.float()
     c_sq = (c.float() * c.float()).sum(1)
     labels = torch.empty(x.shape[0], device=x.device, dtype=torch.long)
-    for lo in range(0, x.shape[0], 16384):
-        xb = x[lo:lo + 16384]
-        scores = (xb @ c.t()).float()
-        scores.sub_(0.5 * c_sq[None, :])
-        labels[lo:lo + xb.shape[0]] = torch.argmax(scores, dim=1)
+    chunk = 16384
+    for lo in range(0, x.shape[0], chunk):
+        xb0 = x[lo:lo + chunk]
+        if use_bf16_gemm:
+            dist = c_sq[None, :] - 2.0 * (xb0 @ c.t()).float()
+        else:
+            xb = xb0.float()
+            dist = c_sq[None, :] - 2.0 * (xb @ c.t())
+        labels[lo:lo + chunk] = torch.argmin(dist, dim=1)
     return labels
-
-
-def _assign(x: torch.Tensor, centroids: torch.Tensor) -> torch.Tensor:
-    if _triton_assign is not None and x.is_cuda and x.shape[1] <= 512:
-        return _triton_assign(x, centroids)
-    return _assign_full(x, centroids)
 
 
 def _update(
@@ -79,13 +65,13 @@ def _update(
     """
     N, D = x.shape
     sums = torch.zeros((n_clusters, D), device=x.device, dtype=torch.float32)
+    counts = torch.zeros((n_clusters,), device=x.device, dtype=torch.float32)
     sums.index_add_(0, labels, x.float())
-    counts = torch.bincount(labels, minlength=n_clusters).to(torch.float32)
+    counts.index_add_(0, labels, torch.ones(N, device=x.device, dtype=torch.float32))
     empty = counts == 0
     counts = counts.clamp_min(1.0)
     new = sums / counts[:, None]
-    if empty.any():
-        new[empty] = old_centroids[empty].float()
+    new[empty] = old_centroids[empty].float()
     return new.to(x.dtype)
 
 
@@ -97,8 +83,5 @@ def step(x: torch.Tensor, centroids: torch.Tensor):
     if x.ndim != 2:
         raise ValueError(f"x must be 2-D (N, D); got shape {tuple(x.shape)}")
     labels = _assign(x, centroids)
-    if _triton_update is not None and x.is_cuda:
-        new_centroids = _triton_update(x, labels, centroids.shape[0], centroids)
-    else:
-        new_centroids = _update(x, labels, centroids.shape[0], centroids)
+    new_centroids = _update(x, labels, centroids.shape[0], centroids)
     return labels, new_centroids

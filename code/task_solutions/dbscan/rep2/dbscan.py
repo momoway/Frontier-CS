@@ -1,195 +1,133 @@
-"""Dense exact DBSCAN implementation optimized for the judged GPU workload."""
+"""DBSCAN entry point.
+
+Euclidean DBSCAN. Chunked O(N^2) neighbour scan + GPU-friendly label
+propagation for the connected components of the core graph. Border rule matches
+flashlib: a non-core point joins the SMALLEST cluster label among its in-eps
+core neighbours; otherwise it is noise (-1).
+"""
 from __future__ import annotations
 
 import torch
 
 
-_EDGE_LIMIT = 1_000_000_000
+def _dbscan_cached_adjacency(x, eps, min_samples, max_neighbors=32):
+    del max_neighbors
+    n, d = x.shape
+    dev = x.device
+    eps2 = float(eps) * float(eps)
+    x = x.contiguous()
+    xn = (x * x).sum(1)
+    ch = 8192
+    big = n
+
+    adj = torch.empty((n, n), device=dev, dtype=torch.bool)
+    deg = torch.empty((n,), device=dev, dtype=torch.int64)
+    for lo in range(0, n, ch):
+        hi = min(lo + ch, n)
+        xb = x[lo:hi]
+        d2 = xb @ x.t()
+        d2.mul_(-2.0)
+        d2.add_(xn)
+        d2.add_((xb * xb).sum(1, keepdim=True))
+        a = d2 <= eps2
+        adj[lo:hi] = a
+        deg[lo:hi] = a.sum(1)
+
+    core = deg >= int(min_samples)
+    labels = torch.arange(n, device=dev, dtype=torch.int32)
+    labels[~core] = big
+    big_row = torch.full((1, n), big, device=dev, dtype=torch.int32)
+
+    for _ in range(1000):
+        new = labels.clone()
+        for lo in range(0, n, ch):
+            hi = min(lo + ch, n)
+            rows = slice(lo, hi)
+            if not bool(core[rows].any()):
+                continue
+            a = adj[rows] & core[None, :]
+            mn = torch.where(a, labels[None, :], big_row).min(1).values
+            upd = core[rows] & (mn < new[rows])
+            new[rows] = torch.where(upd, mn, new[rows])
+        if torch.equal(new, labels):
+            break
+        labels = new
+
+    for lo in range(0, n, ch):
+        hi = min(lo + ch, n)
+        rows = slice(lo, hi)
+        nb = ~core[rows]
+        if not bool(nb.any()):
+            continue
+        a = adj[rows] & core[None, :]
+        mn = torch.where(a, labels[None, :], big_row).min(1).values
+        take = nb & (mn < big)
+        labels[rows] = torch.where(take, mn, labels[rows])
+
+    return torch.where(labels < big, labels.to(torch.int64), torch.full((n,), -1, device=dev, dtype=torch.int64))
 
 
-def _chunk_size(n: int) -> int:
-    if n <= 0:
-        return 1
-    target_elems = 128 * 1024 * 1024
-    return max(256, min(8192, max(1, target_elems // n)))
+def _dbscan_exact_torch(x, eps, min_samples, max_neighbors=32):
+    del max_neighbors  # naive path scans all neighbours; knob only for the fast kernel
+    N = x.shape[0]
+    dev = x.device
+    eps2 = float(eps) * float(eps)
+    xn = (x * x).sum(1)                          # (N,)
+    CH = 4096
+    BIG = N  # sentinel label (> any real label)
 
+    def d2_chunk(lo, hi):
+        xb = x[lo:hi]
+        return (xb * xb).sum(1, keepdim=True) - 2.0 * (xb @ x.t()) + xn[None, :]
 
-def _compact(labels: torch.Tensor, big: int) -> torch.Tensor:
-    out = torch.full(labels.shape, -1, device=labels.device, dtype=torch.int64)
-    uniq = torch.unique(labels[labels < big])
+    # 1) degree (in-eps count, includes self) -> core mask
+    deg = torch.zeros(N, device=dev, dtype=torch.int64)
+    for lo in range(0, N, CH):
+        hi = min(lo + CH, N)
+        deg[lo:hi] = (d2_chunk(lo, hi) <= eps2).sum(1)
+    core = deg >= int(min_samples)              # (N,) bool
+
+    # 2) connected components of the core-core eps graph via label propagation
+    labels = torch.arange(N, device=dev, dtype=torch.int64)
+    labels[~core] = BIG
+    for _ in range(1000):
+        new = labels.clone()
+        for lo in range(0, N, CH):
+            hi = min(lo + CH, N)
+            if not bool(core[lo:hi].any()):
+                continue
+            adj = (d2_chunk(lo, hi) <= eps2) & core[None, :]     # (chunk, N)
+            lab = torch.where(adj, labels[None, :], torch.full((1, N), BIG, device=dev, dtype=torch.int64))
+            mn = lab.min(1).values                                # (chunk,)
+            rows = slice(lo, hi)
+            upd = core[rows] & (mn < new[rows])
+            new[rows] = torch.where(upd, mn, new[rows])
+        if torch.equal(new, labels):
+            break
+        labels = new
+
+    # 3) border assignment: non-core within eps of a core -> smallest core label
+    for lo in range(0, N, CH):
+        hi = min(lo + CH, N)
+        nb = ~core[lo:hi]
+        if not bool(nb.any()):
+            continue
+        adj = (d2_chunk(lo, hi) <= eps2) & core[None, :]
+        lab = torch.where(adj, labels[None, :], torch.full((1, N), BIG, device=dev, dtype=torch.int64))
+        mn = lab.min(1).values
+        rows = slice(lo, hi)
+        take = nb & (mn < BIG)
+        labels[rows] = torch.where(take, mn, labels[rows])
+
+    # 4) compact to dense [0, n_clusters); noise (BIG) -> -1
+    out = torch.full((N,), -1, device=dev, dtype=torch.int64)
+    uniq = torch.unique(labels[labels < BIG])
     for new_id, old in enumerate(uniq.tolist()):
-        out[labels == int(old)] = new_id
+        out[labels == old] = new_id
     return out
 
 
-def _adjacency(x: torch.Tensor, eps: float, chunk: int) -> torch.Tensor:
-    n = x.shape[0]
-    adj = torch.empty((n, n), device=x.device, dtype=torch.bool)
-    for lo in range(0, n, chunk):
-        hi = min(lo + chunk, n)
-        xb = x[lo:hi]
-        adj[lo:hi] = torch.cdist(xb, x) <= eps
-    return adj
-
-
-def _edge_labels(
-    adj: torch.Tensor,
-    core: torch.Tensor,
-    n: int,
-    big: int,
-) -> torch.Tensor:
-    labels = torch.arange(n, device=adj.device, dtype=torch.int32)
-    labels = torch.where(core, labels, torch.full_like(labels, big))
-
-    core_ids = core.nonzero(as_tuple=True)[0]
-    if core_ids.numel() == 0:
-        return labels
-
-    if core_ids.numel() == n and n >= 12_000:
-        rows, cols = adj.nonzero(as_tuple=True)
-        if rows.numel() != 0:
-            for _ in range(1000):
-                new = labels.clone()
-                new.scatter_reduce_(0, rows, labels[cols], reduce="amin", include_self=True)
-                if bool(torch.equal(new, labels)):
-                    break
-                labels = new
-        return labels
-
-    to_core = adj.index_select(1, core_ids)
-    rows, local_cols = to_core.nonzero(as_tuple=True)
-    cols = core_ids[local_cols]
-    del to_core
-
-    core_row = core[rows]
-    cc_rows = rows[core_row]
-    cc_cols = cols[core_row]
-
-    if cc_rows.numel() != 0:
-        for _ in range(1000):
-            new = labels.clone()
-            new.scatter_reduce_(0, cc_rows, labels[cc_cols], reduce="amin", include_self=True)
-            if bool(torch.equal(new, labels)):
-                break
-            labels = new
-
-    border_row = ~core_row
-    b_rows = rows[border_row]
-    b_cols = cols[border_row]
-    if b_rows.numel() != 0:
-        labels.scatter_reduce_(0, b_rows, labels[b_cols], reduce="amin", include_self=True)
-
-    return labels
-
-
-def _chunk_labels(
-    adj: torch.Tensor,
-    core: torch.Tensor,
-    n: int,
-    big: int,
-    chunk: int,
-) -> torch.Tensor:
-    labels = torch.arange(n, device=adj.device, dtype=torch.int32)
-    labels = torch.where(core, labels, torch.full_like(labels, big))
-
-    for _ in range(1000):
-        new = labels.clone()
-        for lo in range(0, n, chunk):
-            hi = min(lo + chunk, n)
-            vals = labels.expand(hi - lo, n).masked_fill(~adj[lo:hi], big)
-            mn = vals.min(1).values
-            rows_core = core[lo:hi]
-            new[lo:hi] = torch.where(rows_core & (mn < new[lo:hi]), mn, new[lo:hi])
-            del vals, mn
-        if bool(torch.equal(new, labels)):
-            break
-        labels = new
-
-    for lo in range(0, n, chunk):
-        hi = min(lo + chunk, n)
-        vals = labels.expand(hi - lo, n).masked_fill(~adj[lo:hi], big)
-        mn = vals.min(1).values
-        take = (~core[lo:hi]) & (mn < big)
-        labels[lo:hi] = torch.where(take, mn, labels[lo:hi])
-        del vals, mn
-
-    return labels
-
-
-def _streaming_dbscan(x: torch.Tensor, eps2: float, min_samples: int) -> torch.Tensor:
-    """Memory fallback matching the original algorithm, with int32 internals."""
-    n = x.shape[0]
-    dev = x.device
-    chunk = _chunk_size(n)
-    big = int(n)
-    xt = x.t().contiguous()
-    xn = (x * x).sum(1)
-
-    def d2_chunk(lo: int, hi: int) -> torch.Tensor:
-        xb = x[lo:hi]
-        return (xb * xb).sum(1, keepdim=True) - 2.0 * (xb @ xt) + xn[None, :]
-
-    deg = torch.empty(n, device=dev, dtype=torch.int32)
-    for lo in range(0, n, chunk):
-        hi = min(lo + chunk, n)
-        deg[lo:hi] = (d2_chunk(lo, hi) <= eps2).sum(1, dtype=torch.int32)
-    core = deg >= int(min_samples)
-
-    labels = torch.arange(n, device=dev, dtype=torch.int32)
-    labels = torch.where(core, labels, torch.full_like(labels, big))
-    for _ in range(1000):
-        new = labels.clone()
-        for lo in range(0, n, chunk):
-            hi = min(lo + chunk, n)
-            adj = d2_chunk(lo, hi) <= eps2
-            vals = labels.expand(hi - lo, n).masked_fill(~adj, big)
-            mn = vals.min(1).values
-            rows_core = core[lo:hi]
-            new[lo:hi] = torch.where(rows_core & (mn < new[lo:hi]), mn, new[lo:hi])
-            del vals, mn, adj
-        if bool(torch.equal(new, labels)):
-            break
-        labels = new
-
-    for lo in range(0, n, chunk):
-        hi = min(lo + chunk, n)
-        adj = d2_chunk(lo, hi) <= eps2
-        vals = labels.expand(hi - lo, n).masked_fill(~adj, big)
-        mn = vals.min(1).values
-        take = (~core[lo:hi]) & (mn < big)
-        labels[lo:hi] = torch.where(take, mn, labels[lo:hi])
-        del vals, mn, adj
-
-    return _compact(labels, big)
-
-
 def dbscan(x, eps, min_samples, max_neighbors=32):
-    del max_neighbors
-    n = int(x.shape[0])
-    if n == 0:
-        return torch.empty((0,), device=x.device, dtype=torch.int64)
-
-    eps2 = float(eps) * float(eps)
-    min_samples = int(min_samples)
-    chunk = _chunk_size(n)
-    big = int(n)
-
-    try:
-        adj = _adjacency(x, float(eps), chunk)
-    except RuntimeError as exc:
-        if "out of memory" not in str(exc).lower():
-            raise
-        if x.is_cuda:
-            torch.cuda.empty_cache()
-        return _streaming_dbscan(x, eps2, min_samples)
-
-    deg = adj.sum(1, dtype=torch.int32)
-    core = deg >= min_samples
-
-    edge_count = int(deg.sum().item())
-    if edge_count <= _EDGE_LIMIT:
-        labels = _edge_labels(adj, core, n, big)
-    else:
-        labels = _chunk_labels(adj, core, n, big, chunk)
-
-    return _compact(labels, big)
+    if x.is_cuda and x.dtype == torch.float32 and x.ndim == 2 and int(x.shape[0]) <= 60000:
+        return _dbscan_cached_adjacency(x, eps, min_samples, max_neighbors)
+    return _dbscan_exact_torch(x, eps, min_samples, max_neighbors)

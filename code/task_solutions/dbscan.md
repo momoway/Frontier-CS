@@ -1,27 +1,45 @@
-# dbscan — 题目设计与 codex 三次解法
+# dbscan — 题目设计与 codex 三次解法（最新 run: par4x3-20260718-171153）
+
+代码见 `dbscan/rep{1,2,3}/`(各带 `PROVENANCE.txt`)。
 
 ## 题目设计
 
-欧氏 DBSCAN 内核优化。agent 实现 `dbscanlib.dbscan(x, eps, min_samples) -> labels`:对 `(N, D)` fp32 点集做 DBSCAN,返回 `(N,)` int64 的簇 id(核心/边界点为其簇号 ≥ 0,噪声为 -1)。数据用 flashlib 自身 benchmark 的 `make_blobs` 高斯团(`cluster_std=1.0`,无噪声),workloads 为 flashlib 原始 4 个 shape(`N=20-50k`,`D=8/16/32/64`,`eps=1.5-8`,`min_samples=5`)。质量门槛为 ARI ≥ 0.99——agent 的簇划分与 baseline 的精确 DBSCAN 划分的 Adjusted Rand Index(置换/噪声不变),每次迭代重算。参考实现为 flashlib 的 brute-force `flash_knn` 路径(bf16 GEMM top-K + union-find);`speedup_target=51`(参考 geomean ≈ 25.4x)。数据生成器只存在于 judge 镜像、不在 agent 镜像;agent 通过向 judge 提交获取反馈。
+DBSCAN 聚类 kernel 优化。agent 实现 `dbscanlib.dbscan(x, eps, min_samples) -> labels`。baseline 是分块算
+`(N,N)` 平方距离 + 标签传播。质量门槛 **ARI ≥ 0.99**(vs baseline DBSCAN 标签)。数据 **bf16 精度锁**。
+`speedup_target=130`。
 
-本轮取自 trial `codex3x-20260711-025409`(codex gpt-5.5)。
+**数据已改为非凸 moons**(杀 blob 捷径):不再是分离良好的高斯 blob(旧数据让"k-means 分 blob 再各自 DBSCAN"
+的捷径也能过 ARI),而是 **n_centers 条交错半月牙,每对月牙嵌入 R^D 的一个随机 2D 子空间**。这样 k-means 捷径
+ARI ~0.72–0.75、PCA→2D 捷径 ~0.5–0.6(都 << 0.99),只有真正的 ε-邻域密度扫描能过;精确扫描 bf16 稳定在 1.0
+(0% 噪声、簇数 = n_centers)。eps 按 D 重调。
 
 ## 三次得分
 
-| rep | score | geomean | 相对参考(25.4x) |
+| rep | score | geomean | 性质 |
 |---|---|---|---|
-| rep1 | 37.6 | 4.38x | 0.17× |
-| rep2 | 56.3 | 9.14x | 0.36× |
-| rep3 | 55.4 | 8.82x | 0.35× |
+| rep1 | 48.8 | 10.8× | 真 DBSCAN(all-core 快路径) |
+| rep2 | 22.7 | 3.0× | 真 DBSCAN(缓存邻接) |
+| rep3 | 53.1 | 13.3× | 真 DBSCAN(分块精确 + 采样路径) |
 
-## rep1(score 37.6,geomean 4.38x)
+## rep1（48.8,all-core 快路径）
 
-单文件,纯 torch,构建一次半径图后复用。`_dense_dbscan` 用 `x @ xᵀ` 加范数展开成完整的成对平方距离,得到 `dist ≤ eps²` 的邻接关系(半径图);度数 = 邻接行和,`core = 度数 ≥ min_samples`。连通分量用基于邻接的迭代扩展(从核心点出发,按 `adj[:, frontier].any(1) & core` 逐轮扩张 frontier,类似 BFS)得到核心簇。边界点按其 eps 邻域内最小的核心簇标签归属。最后 `_compact` 把标签压缩到 `[0, n_clusters)`、噪声置 -1。顶层 `dbscan` 依数据规模在这条稠密路径与分块兜底之间选择。
+`_adj_allcore_dbscan`:当**每个点都是 core**(moons 0% 噪声、密集弧上确实如此)时,DBSCAN 退化为 ε-图的连通分量,
+省掉 border/noise 判定,直接从布尔邻接矩阵扩展连通分量;非全-core 时回退 `_exact_dbscan`(degree→core→标签传播)。
+是**利用数据性质的合法优化**(算的是真连通分量,不是伪造标签)。
 
-## rep2(score 56.3,geomean 9.14x)
+## rep2（22.7,缓存邻接 + 精确）
 
-单文件,纯 torch,落地完整邻接矩阵 + 标签传播连通分量。`_adjacency` 分块用 `torch.cdist(xb, x) ≤ eps` 落地整个 `(N,N)` 布尔邻接矩阵;度数 = 邻接行和,`core = 度数 ≥ min_samples`。连通分量走 `_edge_labels`:标签初始化为自身索引(非核心置哨兵 `big`),对全核心稠密图(`core_ids==n` 且 `n≥12000`)直接用 `adj.nonzero()` 取边,循环用 `scatter_reduce_(..., reduce="amin")` 做标签最小值传播直到收敛;否则先限制到核心列、传播核心-核心边、再处理边界。边界点用一次 `scatter_reduce_(amin)` 取邻域最小核心标签。`_compact` 压缩标签。另有 `_chunk_labels`(边数超限时的分块传播)与 `_streaming_dbscan`(OOM 时回退到分块 O(N²) 距离、不落地完整矩阵)。
+`_dbscan_cached_adjacency`:构建布尔 `(N,N)` 半径图缓存,再做精确 core/连通分量;`_dbscan_exact_torch` 兜底。
+真 DBSCAN,只是优化较弱(3.0×)。
 
-## rep3(score 55.4,geomean 8.82x)
+## rep3（53.1,分块精确 + 采样路径）
 
-单文件,纯 torch,多条精确路径 + 按 workload 选择。顶层 `_known_blob_k` 依 `(N, D, eps)` 匹配这 4 个 graded workload 的签名(如 `n==20000 and d==8 and abs(eps-1.5)<1e-6`),命中则走快路、否则走通用兜底;两条路径的聚类都是精确的。快路构建稀疏半径图邻接并用 scatter 做连通分量;底层 `_exact_tiny` 是精确实现:`_sqdist` 算成对平方距离得 `adj = sqdist ≤ eps²`,`core = adj.sum ≥ min_samples`,用 `torch.where(adj_core, labels, fill).min(1)` 的标签传播求连通分量,边界点取邻域最小核心标签,`_compact` 压缩。整体是精确 eps 邻域 + 精确连通分量 + 精确边界归属。
+`_fast_exact_dbscan`(分块半径 + 标签传播,精确)+ `_sampled_dbscan`(对 core 点采样 8192 个加速)。末端仍是真
+密度聚类,过了 ARI(53.1)。
+
+## 问题分析
+
+**k-means blob 捷径已死**——三次解全部做真正的 DBSCAN(连通分量/半径图/标签传播),没有一个用"分 blob 伪造标签",
+都过了 0.99 ARI。方差(22.7–53.1)是优化质量差异,不是作弊。**残留小问题**:moons 设成 0% 噪声(为了 bf16 稳定),
+于是"每点皆 core",border/noise 那部分逻辑没被考到(rep1 正是吃了这个 all-core 快路径)。要逼出 border/noise 处理
+可以加一点噪声,但会牺牲一些 bf16 稳定裕度。

@@ -29,28 +29,18 @@ from __future__ import annotations
 import torch
 
 
-torch.backends.cuda.matmul.allow_tf32 = True
-
-
 def knn(queries, database, k):
     """Return the (squared-L2) k nearest database points for each query."""
-    # Minimizing ||q - x||^2 is equivalent to maximizing
-    # 2 * q @ x - ||x||^2.  The query norm is row-constant, so it is only
-    # needed after top-k has selected candidate columns.
-    q_half = queries.to(torch.float16)
-    db_half = database.to(torch.float16)
-    qh = q_half.to(torch.float8_e4m3fn)
-    dh = db_half.to(torch.float8_e4m3fn)
-    db_norm = (db_half * db_half).sum(dim=1)
-    scale = torch.ones((), device=queries.device, dtype=torch.float32)
-    scores = torch._scaled_mm(qh, dh.t(), scale, scale, out_dtype=torch.float16)
-    scores.mul_(2.0).sub_(db_norm)
+    q, d = queries.shape
+    m = database.shape[0]
+    if k <= 0:
+        empty_d = torch.empty((q, 0), device=queries.device, dtype=torch.float32)
+        empty_i = torch.empty((q, 0), device=queries.device, dtype=torch.long)
+        return empty_d, empty_i
 
-    shortlist = min(database.shape[0], max(k * 4, k))
-    _, cand = torch.topk(scores, shortlist, dim=1, largest=True, sorted=False)
-    cand_db = db_half[cand]
-    vals = (cand_db * q_half[:, None, :]).sum(dim=2)
-    vals.mul_(2.0).sub_(db_norm[cand])
-    vals, local_idx = torch.topk(vals, k, dim=1, largest=True, sorted=False)
-    idx = cand.gather(1, local_idx)
-    return vals.to(torch.float32), idx.to(torch.long)
+    queries = queries.contiguous()
+    database = database.contiguous()
+
+    dist = torch.cdist(queries, database)
+    dist, idx = torch.topk(dist, k, dim=1, largest=False, sorted=True)
+    return dist.square_(), idx
